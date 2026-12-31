@@ -12,8 +12,7 @@ import { httpProxy } from '../http';
 import {
   duration2Millisecond,
   highlightKeys,
-  millisecond2Duration,
-  parseCookie
+  millisecond2Duration
 } from '../utils';
 import RankingHotImage from '../../assets/images/ranking-hot.jpg';
 import RankingNewImage from '../../assets/images/ranking-new.jpg';
@@ -641,89 +640,127 @@ export async function parseLink(link: string) {
   return null;
 }
 
-export async function qrCodeKey(): Promise<{
-  key: string;
-  url: string;
-} | null> {
-  const ret = await httpRequest(CloudMusicAPI.QRCodeUniKey, {
-    data: {
-      type: 1,
-      noCheckToken: true
-    },
-    headers: {
-      'x-os': 'web',
-      'x-loginmethod': 'QrCode',
-      'x-channelsource': 'undefined',
-      'nm-gcore-status': '1'
-    }
+type FingerprintFactory = (options: {
+  appId: string;
+  timeout: number;
+}) => { getToken(): Promise<{ code: number; token?: string }> };
+
+let sdk: Promise<FingerprintFactory> | undefined;
+
+async function loadFingerprintSDK(): Promise<FingerprintFactory> {
+  const response = await httpProxy({
+    url: 'https://st.music.163.com/device/signature/create/deviceid.js'
   });
-  let url = 'https://music.163.com/login?codekey=' + ret.unikey;
-  const chainId = generateChainId();
-  url += `&chainId=${chainId}`;
-  if (ret && ret.unikey) {
-    return {
-      key: ret.unikey,
-      url: await qrcodeGenerate(url)
+  const source = await response.text();
+  const crypto = await getCryptoJS();
+  // The proxy is configurable. Only execute the reviewed NetEase SDK version.
+  if (
+    crypto.SHA256(source).toString() !==
+    '040dc51e8756ebe3119dc7ac50602ded4674bdc87e3efdf374db68a0675efc91'
+  ) throw new Error('网易云设备验证脚本校验失败');
+
+  const script = document.createElement('script');
+  script.src = URL.createObjectURL(new Blob([source], { type: 'text/javascript' }));
+  try {
+    await new Promise<void>((resolve, reject) => {
+      script.onload = () => resolve();
+      script.onerror = () => reject(new Error('网易云设备验证脚本加载失败'));
+      document.head.append(script);
+    });
+    const { createNEFingerprint } = window as Window & {
+      createNEFingerprint?: FingerprintFactory;
     };
+    if (!createNEFingerprint) throw new Error('网易云设备验证初始化失败');
+    return createNEFingerprint;
+  } finally {
+    script.remove();
+    URL.revokeObjectURL(script.src);
   }
-  return null;
 }
 
-export async function deviceInfo(): Promise<{
-  key: string;
-  url: string;
-} | null> {
-  const ret = await httpRequest(CloudMusicAPI.DeviceInfo, {
-    data: {
-      ydDeviceToken: '7B/lUPIJFk5EU0QFUEKC+S+sv5zAVADk',
-      ydDeviceType: 'WebOnline'
-    },
-    headers: {
-      'x-os': 'web',
-      'x-loginmethod': 'QrCode',
-      'x-channelsource': 'undefined',
-      'nm-gcore-status': '1'
-    },
-    setCookieRename: true
+const webHeaders = {
+  UserAgent: navigator.userAgent,
+  Referer: 'https://music.163.com/',
+  'nm-gcore-status': '1'
+};
+
+async function deviceInfo() {
+  sdk ??= loadFingerprintSDK().catch(error => {
+    sdk = undefined;
+    throw error;
   });
-  console.log('device info: ', ret);
-  return null;
+  const createFingerprint = await sdk;
+  const { code, token } = await createFingerprint({
+    appId: '9d0ef7e0905d422cba1ecf7e73d77e67',
+    timeout: 6000
+  }).getToken();
+  if (code !== 200 || !token) return null;
+  const ret = await httpRequest(CloudMusicAPI.DeviceInfo, {
+    data: { ydDeviceToken: token, ydDeviceType: 'WebOnline' },
+    headers: { ...webHeaders, Cookie: '' }
+  });
+  const id = ret?.data?.sDeviceId;
+  return ret?.code === 200 && typeof id === 'string' && id ? id : null;
 }
 
-function generateChainId(): string {
-  const version = 'v1';
-  const randomNum = Math.floor(Math.random() * 1e6);
-  const deviceId = 'unknown-' + randomNum;
-  const platform = 'web';
-  const action = 'login';
-  const timestamp = Date.now();
-
-  return `${version}_${deviceId}_${platform}_${action}_${timestamp}`;
+function qrHeaders(deviceId: string) {
+  return {
+    ...webHeaders,
+    Cookie: `sDeviceId=${encodeURIComponent(deviceId)}`,
+    'x-os': 'web',
+    'x-channelsource': 'undefined'
+  };
 }
 
-export async function loginStatus(key: string): Promise<{
+export async function qrCodeKey() {
+  const deviceId = await deviceInfo();
+  if (!deviceId) return null;
+  const ret = await httpRequest(CloudMusicAPI.QRCodeUniKey, {
+    data: { type: 1, noCheckToken: true },
+    headers: qrHeaders(deviceId)
+  });
+  if (!ret?.unikey) return null;
+  // One chain per QR code, including every poll after the phone scans it.
+  const chainId = `v1_${deviceId}_web_login_${Date.now()}`;
+  const query = new URLSearchParams({
+    codekey: ret.unikey,
+    chainId,
+    hdw_device: 'web',
+    hdw_appid: 'web',
+    hitExp: '1'
+  });
+  return {
+    key: ret.unikey,
+    chainId,
+    url: await qrcodeGenerate(`https://music.163.com/st/platform/scanlogin?${query}`)
+  };
+}
+
+export async function loginStatus(key: string, chainId?: string): Promise<{
   status: LoginStatus;
   user?: UserInfo;
 }> {
+  const deviceId = chainId?.match(/^v1_(.+)_web_login_\d+$/)?.[1];
+  if (!deviceId) return { status: 'fail' };
   const res = await httpRequest(CloudMusicAPI.LoginStatus, {
-    data: {
-      key: key,
-      type: 1,
-      noCheckToken: true,
-      secureCaptcha: undefined
-    },
+    data: { key, type: 1, noCheckToken: true },
     headers: {
+      ...qrHeaders(deviceId),
       'x-loginmethod': 'QrCode',
-      'x-channelsource': 'undefined',
-      'x-login-chain-id':
-        'v1_YD-V5IaTnucxoBEUkERBEbEydHEc2TFK9nJ_web_login_' + Date.now()
+      'x-login-chain-id': chainId
     },
     setCookieRename: true
   });
   const ret = await res.json();
   switch (ret && ret.code) {
     case 803:
-      const cookies = parseCookie(res.headers.get('Set-Cookie-Renamed') || '');
+      // Go joins Set-Cookie with semicolons, Windows uses commas.
+      const raw = res.headers.get('Set-Cookie-Renamed') || '';
+      const cookies = {
+        MUSIC_U: raw.match(/(?:^|[,;])\s*MUSIC_U=([^;,]+)/)?.[1] || '',
+        __csrf: raw.match(/(?:^|[,;])\s*__csrf=([^;,]+)/)?.[1] || ''
+      };
+      if (!cookies.MUSIC_U) return { status: 'fail' };
       const user = await userInfo(cookies);
       if (user && user.id) {
         user.cookie = {

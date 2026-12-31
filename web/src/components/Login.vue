@@ -20,6 +20,7 @@ const setting = useSettingStore();
 
 const qrCodeImage = ref<string>('');
 const loading = ref(false);
+const failed = ref(false);
 const authorizing = ref(false);
 
 var uniKeyTimeout: any = null;
@@ -32,9 +33,10 @@ let loaded = false;
 const cookie = ref('');
 const cookieChange = useDebounceFn(checkQRCode, 500);
 
-async function checkQRCode(key: string) {
+async function checkQRCode(key: string, chainId?: string) {
   if (!loaded) return;
-  const data = await api.loginStatus(props.type, key);
+  const data = await api.loginStatus(props.type, key, chainId);
+  if (!loaded) return;
   switch (data.status) {
     case 'success':
       setting.userInfo[props.type].id = data!.user!.id;
@@ -44,15 +46,12 @@ async function checkQRCode(key: string) {
       emit('logon');
       return;
     case 'authorizing':
-      authorizing.value = true;
-      qrCodeTimeout = setTimeout(checkQRCode.bind(null, key), 1000);
-      return;
     case 'waiting':
-      qrCodeTimeout = setTimeout(checkQRCode.bind(null, key), 1000);
+      authorizing.value = data.status === 'authorizing';
+      qrCodeTimeout = setTimeout(() => checkQRCode(key, chainId), 1000);
       return;
   }
-  console.log('login error', data);
-  props.qrcode && setTimeout(setQrCodeImage, 1000);
+  if (props.qrcode) uniKeyTimeout = setTimeout(setQrCodeImage, 1000);
 }
 
 async function setQrCodeImage() {
@@ -65,14 +64,20 @@ async function setQrCodeImage() {
     return;
   }
   loading.value = true;
+  failed.value = false;
   const uniKey = await api.qrCodeKey(props.type);
-  console.log('login key', uniKey);
+  if (!loaded) return;
   if (!uniKey) {
+    if (props.type === 'cloud') {
+      loading.value = false;
+      failed.value = true;
+      return;
+    }
     uniKeyTimeout = setTimeout(setQrCodeImage, 1000);
   } else {
     qrCodeImage.value = uniKey.url;
     loading.value = false;
-    qrCodeImage.value && checkQRCode(uniKey.key);
+    qrCodeImage.value && checkQRCode(uniKey.key, uniKey.chainId);
   }
 }
 onMounted(() => {
@@ -88,6 +93,7 @@ onUnmounted(() => {
 <template>
   <div class="music-cloud-login">
     <p>{{ props.title || '扫码登录' }}</p>
+    <button v-if="failed" @click="setQrCodeImage">二维码加载失败，点击重试</button>
     <img
       class="music-cloud-login-image"
       v-if="qrCodeImage && !loading"

@@ -257,8 +257,9 @@ export interface PlatformAPI {
   qrCodeKey?(): Promise<{
     key: string;
     url: string;
+    chainId?: string;
   } | null>;
-  loginStatus?(key: string): Promise<{
+  loginStatus?(key: string, chainId?: string): Promise<{
     status: LoginStatus;
     user?: UserInfo;
   }>;

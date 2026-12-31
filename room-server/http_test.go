@@ -217,6 +217,46 @@ func TestProxyRoute(t *testing.T) {
 	}
 }
 
+func TestNetEaseQRProxyHeaders(t *testing.T) {
+	headers := http.Header{}
+	headers.Add("Set-Cookie", "unused="+strings.Repeat("x", 8192)+"; Path=/")
+	headers.Add("Set-Cookie", "MUSIC_U=example==; HttpOnly; Path=/")
+	headers.Add("Set-Cookie", "__csrf=example; Domain=.music.163.com")
+	renameProxyCookies("https://music.163.com/weapi/login/qrcode/client/login?csrf_token=", headers)
+	if headers.Get("Set-Cookie") != "" || headers.Get("Set-Cookie-Renamed") != "MUSIC_U=example==,__csrf=example" {
+		t.Fatal("expected only the two login cookies in the renamed header")
+	}
+}
+
+func TestProxyCookieRename(t *testing.T) {
+	const cookie = "session=test; Domain=example.org; Path=/"
+	upstream := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.Header().Set("Set-Cookie", cookie)
+		if r.URL.Path == "/redirect" {
+			w.WriteHeader(http.StatusFound)
+		}
+	}))
+	defer upstream.Close()
+	for _, path := range []string{"/", "/redirect"} {
+		body, _ := json.Marshal(proxyRequestData{URL: upstream.URL + path, SetCookieRename: true})
+		rec := httptest.NewRecorder()
+		(&server{}).proxy(rec, httptest.NewRequest(http.MethodPost, "/api/v1/proxy", bytes.NewReader(body)))
+		headers := rec.Header()
+		if path == "/redirect" {
+			var result map[string]string
+			if err := json.Unmarshal(rec.Body.Bytes(), &result); err != nil {
+				t.Fatal(err)
+			}
+			for k, v := range result {
+				headers.Set(k, v)
+			}
+		}
+		if headers.Get("Set-Cookie") != "" || headers.Get("Set-Cookie-Renamed") != cookie {
+			t.Errorf("%s: expected one renamed cookie with domain intact", path)
+		}
+	}
+}
+
 func TestWebSocketQueueCommand(t *testing.T) {
 	store, err := newRoomStore(Config{
 		DataDir: t.TempDir(), MaxRooms: 50, MaxMembersPerRoom: 30,

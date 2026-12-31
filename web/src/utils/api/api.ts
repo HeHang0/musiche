@@ -170,6 +170,7 @@ export async function musicDetail(music: Music): Promise<Music | null> {
 export async function qrCodeKey(type: MusicType): Promise<{
   key: string;
   url: string;
+  chainId?: string;
 } | null> {
   const func = musicAPI.get(type)?.qrCodeKey;
   try {
@@ -182,14 +183,15 @@ export async function qrCodeKey(type: MusicType): Promise<{
 
 export async function loginStatus(
   type: MusicType,
-  key: string
+  key: string,
+  chainId?: string
 ): Promise<{
   status: LoginStatus;
   user?: UserInfo;
 }> {
   const func = musicAPI.get(type)?.loginStatus;
   try {
-    if (func) return await func(key);
+    if (func) return await func(key, chainId);
   } catch (e) {
     console.error(e);
   }

@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"io"
 	"net/http"
+	"net/url"
 	"strings"
 )
 
@@ -45,6 +46,32 @@ func parseSetCookie(values []string) string {
 	return strings.Join(values, ",")
 }
 
+func renameProxyCookies(rawURL string, headers http.Header) {
+	values := headers.Values("Set-Cookie")
+	headers.Del("Set-Cookie")
+	headers.Del("Set-Cookie-Renamed")
+	if len(values) == 0 {
+		return
+	}
+	// Only these two cookies are read by the NetEase QR login client.
+	// Forwarding every cookie twice can overflow the reverse proxy's header buffer.
+	u, err := url.Parse(rawURL)
+	if err == nil && u.Hostname() == "music.163.com" && u.Path == "/weapi/login/qrcode/client/login" {
+		var login []string
+		for _, value := range values {
+			pair, _, _ := strings.Cut(value, ";")
+			name, _, ok := strings.Cut(pair, "=")
+			if ok && (name == "MUSIC_U" || name == "__csrf") {
+				login = append(login, pair)
+			}
+		}
+		values = login
+	}
+	if len(values) > 0 {
+		headers.Set("Set-Cookie-Renamed", parseSetCookie(values))
+	}
+}
+
 func (s *server) proxy(writer http.ResponseWriter, request *http.Request) {
 	if request.Method == http.MethodOptions {
 		return
@@ -77,17 +104,15 @@ func (s *server) proxy(writer http.ResponseWriter, request *http.Request) {
 	if responseBody != nil {
 		defer responseBody.Close()
 	}
+	if data.SetCookieRename {
+		renameProxyCookies(data.URL, headers)
+	}
 	if !data.AllowAutoRedirect && statusCode > 300 && statusCode < 310 {
 		responseHeaders := make(map[string]string)
 		for key, values := range headers {
 			if len(values) > 0 {
 				responseHeaders[key] = strings.Join(values, "; ")
 
-			}
-		}
-		if data.SetCookieRename && headers != nil {
-			if setCookie := headers.Values("Set-Cookie"); len(setCookie) > 0 {
-				responseHeaders["Set-Cookie-Renamed"] = parseSetCookie(setCookie)
 			}
 		}
 		headerBytes, _ := json.Marshal(responseHeaders)
@@ -97,11 +122,6 @@ func (s *server) proxy(writer http.ResponseWriter, request *http.Request) {
 	}
 
 	setProxyResponseHeaders(writer, headers)
-	if data.SetCookieRename && headers != nil {
-		if setCookie := headers.Values("Set-Cookie"); len(setCookie) > 0 {
-			writer.Header().Set("Set-Cookie-Renamed", parseSetCookie(setCookie))
-		}
-	}
 	writer.WriteHeader(statusCode)
 	if responseBody != nil {
 		_, _ = io.Copy(writer, responseBody)
