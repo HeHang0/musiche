@@ -180,6 +180,15 @@ export class MusicConnection {
         case 'pause':
           this.play.pause();
           break;
+        case 'playbackError':
+          this.play.playStatus.loading = false;
+          this.play.playStatus.playing = false;
+          this.play.playStatus.stopped = true;
+          this.play.playStatus.progress = 0;
+          this.play.playStatus.currentTime = '00:00';
+          this.play.playStatus.totalTime = '00:00';
+          ElMessage(messageOption('播放失败，请检查文件或播放地址后重试'));
+          break;
         case 'remove':
           const musicIndex = this.play.musicList.findIndex(
             m => m.id == result.data.id && m.type == result.data.type

@@ -73,7 +73,7 @@ namespace Musiche.Server
             {
                 foreach (string fileName in Directory.GetFiles(filePath))
                 {
-                    if (!onlyAudio || AudioExtensions.Contains(Path.GetExtension(fileName)))
+                    if (!onlyAudio || AudioExtensions.Contains(Path.GetExtension(fileName), StringComparer.OrdinalIgnoreCase))
                     {
                         pathList.Add(fileName);
                     }

@@ -6,7 +6,7 @@ namespace Musiche.Audio
 {
     public delegate void PlatStateChangedEventHandler(object sender, PlaybackState state);
     public delegate void AudioInitializedEventHandler(object sender, TimeSpan totalTime);
-    public class AudioPlay
+    public class AudioPlay : IDisposable
     {
         AudioFileReader mediaFoundationReader = null;
         WaveOut wasapiOut = null;
@@ -23,7 +23,6 @@ namespace Musiche.Audio
             fadeInTimer = new DispatcherTimer();
             fadeInTimer.Interval = TimeSpan.FromMilliseconds(100);
             fadeInTimer.Tick += OnFadeInTimerTick;
-            wasapiOut = new WaveOut();
         }
 
         private void OnFadeInTimerTick(object sender, EventArgs e)
@@ -40,14 +39,36 @@ namespace Musiche.Audio
             }
         }
 
-        private void WasapiOut_PlaybackStopped(object sender, StoppedEventArgs e)
+        public bool PlaybackFailed { get; private set; }
+
+        public void Dispose()
         {
-            PlatStateChanged?.Invoke(this, PlaybackState.Stopped);
-            mediaFoundationReader.Position = 0;
-            mediaFoundationReader?.Close();
+            fadeInTimer.Stop();
+            fadeInVolume = 0;
+            if (wasapiOut != null)
+            {
+                wasapiOut.PlaybackStopped -= WasapiOut_PlaybackStopped;
+                wasapiOut.Dispose();
+                wasapiOut = null;
+            }
             mediaFoundationReader?.Dispose();
             mediaFoundationReader = null;
-            wasapiOut.PlaybackStopped -= WasapiOut_PlaybackStopped;
+        }
+
+        private void WasapiOut_PlaybackStopped(object sender, StoppedEventArgs e)
+        {
+            // WaveOut posts this event asynchronously, sometimes after a track switch.
+            if (!ReferenceEquals(sender, wasapiOut)) return;
+            FinishPlayback(e.Exception);
+        }
+
+        private void FinishPlayback(Exception error)
+        {
+            Dispose();
+            _progress = 0;
+            PlaybackFailed = error != null;
+            if (PlaybackFailed) Logger.Logger.Error("Audio playback failed", error.GetType().Name, error.HResult);
+            PlatStateChanged?.Invoke(this, PlaybackState.Stopped);
         }
 
         public void Play(string url)
@@ -57,31 +78,38 @@ namespace Musiche.Audio
                 Play();
                 return;
             }
-            wasapiOut?.Stop();
-            wasapiOut?.Dispose();
+            Dispose();
+            PlaybackFailed = false;
             try
             {
                 mediaFoundationReader = new AudioFileReader(url);
                 wasapiOut = new WaveOut();
                 wasapiOut.PlaybackStopped += WasapiOut_PlaybackStopped;
                 wasapiOut.Init(mediaFoundationReader);
+                if (_progress > 0) Progress = _progress;
                 RunFadeIn();
-                wasapiOut?.Play();
-                if (_progress > 0)
-                {
-                    Progress = _progress;
-                }
-                AudioInitialized?.Invoke(this, mediaFoundationReader.TotalTime);
+                wasapiOut.Play();
             }
-            catch (Exception)
+            catch (Exception ex)
             {
+                FinishPlayback(ex);
+                return;
             }
-            PlatStateChanged?.Invoke(this, wasapiOut?.PlaybackState ?? PlaybackState.Stopped);
+            AudioInitialized?.Invoke(this, mediaFoundationReader.TotalTime);
+            PlatStateChanged?.Invoke(this, wasapiOut.PlaybackState);
+        }
+
+        public void Seek(TimeSpan position)
+        {
+            if (mediaFoundationReader == null) return;
+            var end = mediaFoundationReader.TotalTime;
+            mediaFoundationReader.CurrentTime = position < TimeSpan.Zero ? TimeSpan.Zero :
+                position > end ? end : position;
         }
 
         private void RunFadeIn()
         {
-            if (fadeIn)
+            if (fadeIn && _volume > 0)
             {
                 fadeInVolume = (float)Math.Round(_volume * 1.0f / 100, 2);
                 wasapiOut.Volume = 0;
@@ -165,11 +193,8 @@ namespace Musiche.Audio
             }
             set
             {
-                _volume = value;
-                if (wasapiOut == null) return;
-                if (value < 0) wasapiOut.Volume = 0;
-                else if (value > 100) wasapiOut.Volume = 1;
-                wasapiOut.Volume = value * 1f / 100;
+                _volume = Math.Min(100, Math.Max(0, value));
+                if (wasapiOut != null) wasapiOut.Volume = _volume / 100f;
             }
         }
 

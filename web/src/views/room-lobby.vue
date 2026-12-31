@@ -413,13 +413,13 @@ watch(keyword, () => {
 .music-room-lobby {
   flex-direction: column;
   height: 100%;
-  padding: 0 20px;
   display: flex;
 }
 .music-room-lobby-header {
   justify-content: space-between;
   align-items: center;
   margin: 30px 0 20px;
+  padding: 0 20px;
   display: flex;
   h1 {
     margin: 0;
@@ -444,6 +444,10 @@ watch(keyword, () => {
   grid-template-columns: repeat(3, minmax(0, 1fr));
   gap: 16px;
   min-height: 160px;
+  flex: 1;
+  overflow-y: auto;
+  padding: 0 20px 16px 20px;
+  margin-bottom: 4px;
 }
 .music-room-card::before {
 }

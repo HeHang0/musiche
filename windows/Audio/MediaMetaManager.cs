@@ -1,214 +1,163 @@
-﻿using NAudio.Wave;
+using NAudio.Wave;
 using System;
+using System.Windows;
+using System.Windows.Interop;
 using System.Windows.Threading;
-
-#if NETFRAMEWORK
 using Windows.Media;
-using System.Diagnostics;
-using System.IO;
+using Windows.Storage.Streams;
+#if NETFRAMEWORK
 using System.Runtime.InteropServices;
 using System.Runtime.InteropServices.WindowsRuntime;
-using System.Windows.Interop;
-using System.Windows;
 #endif
 
 namespace Musiche.Audio
 {
     public delegate void AudioStatusChangedEventHandler(object sender, string message);
-    public class MediaMetaManager : IDisposable
+
+    public sealed class MediaMetaManager : IDisposable
     {
-        private readonly Dispatcher _dispatcher;
-        public Dispatcher Dispatcher => _dispatcher;
+        public Dispatcher Dispatcher { get; } = Dispatcher.CurrentDispatcher;
         public event AudioStatusChangedEventHandler AudioStatusChanged;
-#if NETFRAMEWORK
-        private static void InitProgramsLnk()
-        {
-            string startupFolderPath = Environment.GetFolderPath(Environment.SpecialFolder.Programs);
-            string appPath = Process.GetCurrentProcess()?.MainModule.FileName ?? string.Empty;
-            if (string.IsNullOrWhiteSpace(appPath)) return;
-            string lnkPath = Path.Combine(startupFolderPath, Path.GetFileNameWithoutExtension(appPath) + ".lnk");
-            var exists = File.Exists(lnkPath);
-            if (exists)
-            {
-                var linkFile = ShellLink.Shortcut.ReadFromFile(lnkPath);
-                if (linkFile.ExtraData.EnvironmentVariableDataBlock.TargetUnicode == lnkPath)
-                {
-                    return;
-                }
-                File.Delete(lnkPath);
-            }
-            ShellLink.Shortcut.CreateShortcut(appPath, "startup").WriteToFile(lnkPath);
-        }
+        public event Action<TimeSpan> SeekRequested;
 
-        static MediaMetaManager()
-        {
-            try
-            {
-                InitProgramsLnk();
-            }
-            catch (Exception ex)
-            {
-                Logger.Logger.Error("Init Programs Lnk Error", ex);
-            }
-        }
-        private static readonly bool _supported = true;
-#else
-        private static readonly bool _supported = false;
-#endif
-        public static bool Supported => _supported;
-        public MediaMetaManager()
-        {
-            _dispatcher = Dispatcher.CurrentDispatcher;
-        }
+        private SystemMediaTransportControls controls;
+        private SystemMediaTransportControlsTimelineProperties timeline;
+        private bool unavailable;
 
 #if NETFRAMEWORK
-        SystemMediaTransportControls _systemMediaTransportControls;
-        SystemMediaTransportControlsTimelineProperties _systemMediaTimelineProperties;
-
         [Guid("ddb0472d-c911-4a1f-86d9-dc3d71a95f5a")]
         [InterfaceType(ComInterfaceType.InterfaceIsIInspectable)]
         interface ISystemMediaTransportControlsInterop
         {
-            SystemMediaTransportControls GetForWindow(IntPtr Window, in Guid riid);
-        }
-
-        private void InitMediaPlay()
-        {
-            var smtcInterop = (ISystemMediaTransportControlsInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(SystemMediaTransportControls));
-            IntPtr hWnd = new WindowInteropHelper(Application.Current.MainWindow).Handle;
-            _systemMediaTransportControls = smtcInterop.GetForWindow(hWnd, new Guid("99FA3FF4-1742-42A6-902E-087D41F965EC"));
-            _systemMediaTransportControls.IsEnabled = true;
-            _systemMediaTransportControls.ButtonPressed += OnMediaTransportControlClick;
-            _systemMediaTransportControls.PropertyChanged += OnMediaTransportControlPropertyChanged;
-            _systemMediaTransportControls.IsRecordEnabled = false;
-            _systemMediaTransportControls.IsStopEnabled = false;
-            _systemMediaTransportControls.IsNextEnabled = true;
-            _systemMediaTransportControls.IsPauseEnabled = true;
-            _systemMediaTransportControls.IsPreviousEnabled = true;
-            _systemMediaTransportControls.IsPlayEnabled = true;
-            _systemMediaTimelineProperties = new SystemMediaTransportControlsTimelineProperties();
-        }
-
-        private void OnMediaTransportControlPropertyChanged(SystemMediaTransportControls sender, SystemMediaTransportControlsPropertyChangedEventArgs args)
-        {
-        }
-
-        private void OnMediaTransportControlClick(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
-        {
-            string message = string.Empty;
-            switch (args.Button)
-            {
-                case SystemMediaTransportControlsButton.Play:
-                    message = "play";
-                    break;
-                case SystemMediaTransportControlsButton.Pause:
-                case SystemMediaTransportControlsButton.Stop:
-                    message = "pause";
-                    break;
-                case SystemMediaTransportControlsButton.Previous:
-                    message = "last";
-                    break;
-                case SystemMediaTransportControlsButton.Next:
-                    message = "next";
-                    break;
-                case SystemMediaTransportControlsButton.Record:
-                case SystemMediaTransportControlsButton.FastForward:
-                case SystemMediaTransportControlsButton.Rewind:
-                case SystemMediaTransportControlsButton.ChannelUp:
-                case SystemMediaTransportControlsButton.ChannelDown:
-                    break;
-            }
-            if (!string.IsNullOrWhiteSpace(message))
-            {
-                AudioStatusChanged?.Invoke(this, message);
-            }
+            SystemMediaTransportControls GetForWindow(IntPtr window, in Guid riid);
         }
 #endif
-        MediaMetadata _metadata = null;
-        public void SetMediaMeta(MediaMetadata metadata, bool playing)
+
+        private bool EnsureControls()
         {
-            _metadata = metadata;
-#if NETFRAMEWORK
+            if (unavailable) return false;
+            if (controls != null) return true;
             try
             {
-                if (_systemMediaTransportControls == null)
-                {
-                    InitMediaPlay();
-                }
-                if (_systemMediaTransportControls.DisplayUpdater.Type != MediaPlaybackType.Music)
-                {
-                    // 如果尚未初始化，则初始化
-                    _systemMediaTransportControls.DisplayUpdater.Type = MediaPlaybackType.Music;
-                }
-                _systemMediaTransportControls.DisplayUpdater.MusicProperties.Title = metadata.Title;
-                _systemMediaTransportControls.DisplayUpdater.MusicProperties.AlbumTitle = metadata.Album;
-                _systemMediaTransportControls.DisplayUpdater.MusicProperties.AlbumArtist = metadata.Artist;
-                _systemMediaTransportControls.DisplayUpdater.MusicProperties.Artist = metadata.Artist;
-                if (metadata.Artwork != null && metadata.Artwork.Length > 0)
-                {
-                    _systemMediaTransportControls.DisplayUpdater.Thumbnail = Windows.Storage.Streams.RandomAccessStreamReference.CreateFromUri(new Uri(metadata.Artwork[0].Src));
-                }
-                else
-                {
-                    _systemMediaTransportControls.DisplayUpdater.Thumbnail = null;
-                }
-                _systemMediaTransportControls.DisplayUpdater.Update();
+                var hwnd = new WindowInteropHelper(Application.Current.MainWindow).Handle;
+                if (hwnd == IntPtr.Zero) return false;
+#if NETFRAMEWORK
+                var factory = (ISystemMediaTransportControlsInterop)WindowsRuntimeMarshal.GetActivationFactory(typeof(SystemMediaTransportControls));
+                controls = factory.GetForWindow(hwnd, new Guid("99FA3FF4-1742-42A6-902E-087D41F965EC"));
+#else
+                controls = SystemMediaTransportControlsInterop.GetForWindow(hwnd);
+#endif
+                timeline = new SystemMediaTransportControlsTimelineProperties();
+                controls.IsNextEnabled = true;
+                controls.IsPreviousEnabled = true;
+                controls.IsPauseEnabled = true;
+                controls.IsPlayEnabled = true;
+                controls.ButtonPressed += OnButton;
+                controls.PlaybackPositionChangeRequested += OnSeek;
+                controls.IsEnabled = true;
+                return true;
             }
             catch (Exception ex)
             {
-                Logger.Logger.Error("SetMediaMeta error", ex);
+                // Missing media features must not prevent local audio playback.
+                unavailable = true;
+                Logger.Logger.Error("Initialize system media controls", ex);
+                return false;
             }
-#endif
         }
 
-        public void SetMediaControlPlayState(PlaybackState playbackState)
+        private void OnButton(SystemMediaTransportControls sender, SystemMediaTransportControlsButtonPressedEventArgs args)
         {
-#if NETFRAMEWORK
-            if (_systemMediaTransportControls == null)
+            string message;
+            switch (args.Button)
             {
-                InitMediaPlay();
-                if (_metadata != null) SetMediaMeta(_metadata, playbackState == PlaybackState.Playing);
+                case SystemMediaTransportControlsButton.Play: message = "play"; break;
+                case SystemMediaTransportControlsButton.Stop:
+                case SystemMediaTransportControlsButton.Pause: message = "pause"; break;
+                case SystemMediaTransportControlsButton.Previous: message = "last"; break;
+                case SystemMediaTransportControlsButton.Next: message = "next"; break;
+                default: return;
             }
-            switch (playbackState)
+            Dispatcher.InvokeAsync(() => AudioStatusChanged?.Invoke(this, message));
+        }
+
+        private void OnSeek(SystemMediaTransportControls sender, PlaybackPositionChangeRequestedEventArgs args)
+        {
+            var position = args.RequestedPlaybackPosition;
+            Dispatcher.InvokeAsync(() => SeekRequested?.Invoke(position));
+        }
+
+        public void SetMediaMeta(MediaMetadata metadata, bool playing)
+        {
+            if (metadata == null || !EnsureControls()) return;
+            try
             {
-                //case PlaybackState.Stopped: 
-                //case PlaybackState.Paused:
-                //    _systemMediaTransportControls.PlaybackStatus = MediaPlaybackStatus.Paused;
-                //    break;
-                case PlaybackState.Playing:
-                    _systemMediaTransportControls.PlaybackStatus = MediaPlaybackStatus.Playing;
-                    break;
-                default:
-                    _systemMediaTransportControls.PlaybackStatus = MediaPlaybackStatus.Paused;
-                    break;
+                var display = controls.DisplayUpdater;
+                display.Type = MediaPlaybackType.Music;
+                var music = display.MusicProperties;
+                music.Title = metadata.Title ?? string.Empty;
+                music.AlbumTitle = metadata.Album ?? string.Empty;
+                music.Artist = music.AlbumArtist = metadata.Artist ?? string.Empty;
+                display.Thumbnail = null;
+                if (metadata.Artwork?.Length > 0 &&
+                    Uri.TryCreate(metadata.Artwork[0]?.Src, UriKind.Absolute, out var uri) &&
+                    (uri.Scheme == Uri.UriSchemeHttps || uri.Scheme == Uri.UriSchemeHttp))
+                {
+                    display.Thumbnail = RandomAccessStreamReference.CreateFromUri(uri);
+                }
+                display.Update();
+                SetMediaControlPlayState(playing ? PlaybackState.Playing : PlaybackState.Paused);
             }
-#endif
+            catch (Exception ex)
+            {
+                Logger.Logger.Error("Update media metadata", ex);
+            }
+        }
+
+        public void SetMediaControlPlayState(PlaybackState state)
+        {
+            if (!EnsureControls()) return;
+            try
+            {
+                controls.PlaybackStatus = state == PlaybackState.Playing ? MediaPlaybackStatus.Playing :
+                    state == PlaybackState.Paused ? MediaPlaybackStatus.Paused : MediaPlaybackStatus.Stopped;
+            }
+            catch (Exception ex)
+            {
+                Logger.Logger.Error("Update media status", ex);
+            }
         }
 
         public void UpdateMediaControlTimeline(TimeSpan position, TimeSpan endTime)
         {
-#if NETFRAMEWORK
-            if (_systemMediaTransportControls == null) return;
-            _systemMediaTimelineProperties.StartTime = TimeSpan.Zero;
-            _systemMediaTimelineProperties.EndTime = endTime;
-            _systemMediaTimelineProperties.Position = position;
-            _systemMediaTimelineProperties.MinSeekTime = TimeSpan.Zero;
-            _systemMediaTimelineProperties.MaxSeekTime = endTime;
-            _systemMediaTransportControls.UpdateTimelineProperties(_systemMediaTimelineProperties);
-#endif
+            if (!EnsureControls()) return;
+            timeline.StartTime = timeline.MinSeekTime = TimeSpan.Zero;
+            timeline.EndTime = timeline.MaxSeekTime = endTime;
+            UpdateMediaControlPosition(position);
         }
 
         public void UpdateMediaControlPosition(TimeSpan position)
         {
-#if NETFRAMEWORK
-            if (_systemMediaTransportControls == null) return;
-            _systemMediaTimelineProperties.Position = position;
-            _systemMediaTransportControls.UpdateTimelineProperties(_systemMediaTimelineProperties);
-#endif
+            if (controls == null || unavailable) return;
+            try
+            {
+                timeline.Position = position > timeline.EndTime ? timeline.EndTime : position;
+                controls.UpdateTimelineProperties(timeline);
+            }
+            catch (Exception ex)
+            {
+                Logger.Logger.Error("Update media timeline", ex);
+            }
         }
 
         public void Dispose()
         {
+            unavailable = true;
+            if (controls == null) return;
+            controls.ButtonPressed -= OnButton;
+            controls.PlaybackPositionChangeRequested -= OnSeek;
+            controls.IsEnabled = false;
+            controls = null;
         }
     }
 }

@@ -15,7 +15,6 @@ namespace Musiche
         protected override void OnStartup(StartupEventArgs e)
         {
             base.OnStartup(e);
-            RegisterUrlProtocol();
             procMutex = new System.Threading.Mutex(true, "_MUSICHE_MUTEX", out var result);
             if (!result)
             {
@@ -33,6 +32,8 @@ namespace Musiche
                 System.Diagnostics.Process.GetCurrentProcess().Kill();
                 return;
             }
+            Utils.AppIdentity.Register();
+            RegisterUrlProtocol();
             MainWindow = new MainWindow();
             MainWindow.Show();
         }

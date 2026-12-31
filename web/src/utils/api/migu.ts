@@ -231,12 +231,16 @@ export function getCookie() {
 }
 
 export async function search(keywords: string, offset: number) {
-  const query = `?text=${encodeURIComponent(keywords).replace(
-    /%20/g,
-    '+'
-  )}&pageNo=${Math.round(offset / 30) + 1}&pageSize=30`;
-  var url = `https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0${query}`;
-  var urlTotal = `https://app.u.nf.migu.cn/pc/bmw/album/search/v1.0${query}`;
+  // The song endpoint caps each page at 20 even when a larger size is requested.
+  const pageSize = 20;
+  const query = new URLSearchParams({
+    text: keywords,
+    pageNo: String(Math.floor(offset / pageSize) + 1),
+    pageSize: String(pageSize)
+  });
+  const url = `https://app.u.nf.migu.cn/pc/resource/song/item/search/v1.0?${query}`;
+  query.set('searchSwitch', JSON.stringify({ song: 1 }));
+  const urlTotal = `https://app.u.nf.migu.cn/pc/v1.0/content/search_all.do?${query}`;
   const requestParams = {
     method: 'GET',
     data: '',
@@ -247,19 +251,20 @@ export async function search(keywords: string, offset: number) {
         'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/117.0.0.0 Safari/537.36'
     }
   };
-  const [res, resTotal] = await Promise.all([
-    httpProxy({ url, ...requestParams }),
+  const [ret, count] = await Promise.all([
+    httpProxy({ url, ...requestParams }).then(res => res.json()),
     httpProxy({ url: urlTotal, ...requestParams })
+      .then(res => res.json())
+      .then(data => Number(data?.songResultData?.totalCount))
+      .catch(() => 0)
   ]);
-  const ret = await res.json();
-  const retTotal = await resTotal.json();
-  console.log('search', ret, retTotal);
   const list: Music[] = [];
-  const total: number = Number(retTotal.data?.result?.totalCount || 0);
-  ret?.map((m: any) => {
+  ret?.forEach((m: any) => {
     const music = parseMusic3(m);
-    music && list.push(music);
+    if (music) list.push(music);
   });
+  const loaded = offset + list.length;
+  const total = list.length ? Math.max(loaded, count || 0) : loaded;
   highlightKeys(list, keywords);
   return {
     total,

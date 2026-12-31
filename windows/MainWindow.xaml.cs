@@ -61,10 +61,12 @@ namespace Musiche
             positionTimer.Interval = TimeSpan.FromMilliseconds(500);
             positionTimer.Tick += UpdateAudioPosition;
             positionTimer.Stop();
-            if (MediaMetaManager.Supported)
+            mediaMetaManager.AudioStatusChanged += OnAudioStatusChanged;
+            mediaMetaManager.SeekRequested += position =>
             {
-                mediaMetaManager.AudioStatusChanged += OnAudioStatusChanged;
-            }
+                audioPlay.Seek(position);
+                UpdateAudioPosition(this, null);
+            };
             InitNamedPipeServerStream();
         }
 
@@ -101,10 +103,7 @@ namespace Musiche
         private void UpdateAudioPosition(object sender, EventArgs e)
         {
             _ = webSocketHandler.SendStatus();
-            if (MediaMetaManager.Supported)
-            {
-                mediaMetaManager.UpdateMediaControlPosition(audioPlay.CurrentTimeSpan);
-            }
+            mediaMetaManager.UpdateMediaControlPosition(audioPlay.CurrentTimeSpan);
         }
 
         private void UnhandledException(object sender, UnhandledExceptionEventArgs e)
@@ -123,6 +122,13 @@ namespace Musiche
             else positionTimer?.Stop();
             if (state == NAudio.Wave.PlaybackState.Stopped)
             {
+                mediaMetaManager.UpdateMediaControlTimeline(TimeSpan.Zero, TimeSpan.Zero);
+                if (audioPlay.PlaybackFailed)
+                {
+                    UpdateAudioPosition(this, null);
+                    webSocketHandler.SendMessage("{\"type\": \"playbackError\"}");
+                    return;
+                }
                 webSocketHandler.SendMessage("{\"type\": \"next\",\"data\": \"true\"}");
             }
             else
@@ -293,6 +299,7 @@ namespace Musiche
             webview2?.SaveConfig(true);
             webview2?.webview2?.Stop();
             webview2?.webview2?.Dispose();
+            audioPlay.Dispose();
             mediaMetaManager?.Dispose();
             Application.Current.Shutdown();
         }

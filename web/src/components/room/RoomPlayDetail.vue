@@ -293,6 +293,28 @@ onUnmounted(() => {
     .music-play-detail-header > span > .music-button-pure {
       border-radius: 50%;
     }
+    .music-play-detail-header {
+      .music-button-pure {
+        border: 1px solid rgba(255, 255, 255, 0.14);
+        color: rgba(240, 246, 255, 0.75);
+        background: rgba(7, 10, 17, 0.42);
+        box-shadow: none;
+        backdrop-filter: blur(12px);
+        transition:
+          color 0.2s,
+          border-color 0.2s,
+          background 0.2s,
+          box-shadow 0.2s;
+        &:hover,
+        &:focus-visible {
+          color: white;
+          border-color: rgba(128, 225, 255, 0.52);
+          background: rgba(32, 73, 116, 0.72);
+          box-shadow: 0 0 24px rgba(75, 174, 231, 0.22);
+          transform: none;
+        }
+      }
+    }
   }
 }
 .music-play-detail {

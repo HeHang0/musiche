@@ -180,6 +180,10 @@ watch(() => play.playDetailShow, setTheme);
       :style="imageThemeStyle">
       <div
         class="music-play-detail-header"
+        :class="{
+          'is-particle-pass-through': play.playerMode === 'particle',
+          'is-controls-hidden': mouseStillness
+        }"
         @mouseenter="setMouseMotion"
         :style="mouseStillness ? 'opacity:0;pointer-events:none' : ''">
         <span>
@@ -274,6 +278,17 @@ watch(() => play.playDetailShow, setTheme);
       width: 35px;
       height: 35px;
       color: white;
+      &:hover {
+        color: white;
+        border-color: var(--music-button-border-color);
+        background-color: var(--music-button-background-hover);
+      }
+    }
+    .particle-stage-settings {
+      top: 47px;
+      right: auto;
+      bottom: auto;
+      left: 0;
     }
   }
 }
@@ -307,6 +322,12 @@ watch(() => play.playDetailShow, setTheme);
     }
     &-right {
       display: flex;
+    }
+    &.is-particle-pass-through {
+      pointer-events: none;
+      &:not(.is-controls-hidden) > * {
+        pointer-events: auto;
+      }
     }
   }
   &-body {
