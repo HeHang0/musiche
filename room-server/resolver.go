@@ -29,7 +29,7 @@ type Resolver struct {
 
 type resolvedCacheItem struct {
 	music   Music
-	expires time.Time
+	created time.Time
 }
 
 var errInvalidCredential = errors.New("音乐平台 Cookie 无效，请管理员重新登录")
@@ -38,7 +38,7 @@ func newResolver(config Config) *Resolver {
 	return &Resolver{config: config, client: &http.Client{Timeout: 12 * time.Second}, cache: map[string]resolvedCacheItem{}}
 }
 
-func (r *Resolver) resolve(room *Room, music Music, quality string) (Music, error) {
+func (r *Resolver) resolve(room *Room, music Music, quality string, refresh bool) (Music, error) {
 	if music.ID == "" || music.Type == "" {
 		return Music{}, errors.New("无效的歌曲")
 	}
@@ -50,12 +50,16 @@ func (r *Resolver) resolve(room *Room, music Music, quality string) (Music, erro
 	room.mu.RUnlock()
 	key := r.cacheKey(roomID, music, quality)
 	r.mu.Lock()
-	if cached, ok := r.cache[key]; ok && time.Now().Before(cached.expires) {
-		r.mu.Unlock()
+	cached, ok := r.cache[key]
+	r.mu.Unlock()
+	// Keep shared URLs when the server cannot resolve a replacement. Reuse
+	// recent results if multiple listeners recover at about the same time.
+	canResolve := configured || music.Type == "migu"
+	age := time.Since(cached.created)
+	if ok && age < r.config.AudioCacheTTL && (!refresh || !canResolve || age < 5*time.Second) {
 		return cached.music, nil
 	}
-	r.mu.Unlock()
-	if !configured && music.Type != "migu" {
+	if !canResolve {
 		return Music{}, fmt.Errorf("房间未配置%s的解析 Cookie", sourceName(music.Type))
 	}
 	cookie, _ := readCredential(path, music.Type, r.config.CookieKey)
@@ -87,7 +91,7 @@ func (r *Resolver) resolve(room *Room, music Music, quality string) (Music, erro
 		return Music{}, err
 	}
 	r.mu.Lock()
-	r.cache[key] = resolvedCacheItem{music: resolved, expires: time.Now().Add(r.config.AudioCacheTTL)}
+	r.cache[key] = resolvedCacheItem{music: resolved, created: time.Now()}
 	r.mu.Unlock()
 	return resolved, nil
 }
@@ -369,7 +373,7 @@ func (r *Resolver) cacheResolved(room *Room, music Music, quality string) error 
 	key := r.cacheKey(room.config.ID, music, quality)
 	room.mu.RUnlock()
 	r.mu.Lock()
-	r.cache[key] = resolvedCacheItem{music: music, expires: time.Now().Add(r.config.AudioCacheTTL)}
+	r.cache[key] = resolvedCacheItem{music: music, created: time.Now()}
 	r.mu.Unlock()
 	return nil
 }

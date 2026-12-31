@@ -573,27 +573,10 @@ func (c *RoomConnection) handle(command ClientCommand) error {
 		if !c.isAdmin(command.AdminToken) {
 			return errors.New("请输入管理员密码后再操作")
 		}
-		c.room.mu.Lock()
-		if c.room.state.Current == nil || c.room.state.Current.ID != command.QueueID {
-			c.room.mu.Unlock()
+		if command.QueueID == "" {
 			return nil
 		}
-		member := c.room.config.Members[c.memberID]
-		now := time.Now().UTC()
-		c.room.state.Current = advanceQueueItem(&c.room.state, c.room.state.QueueLoop)
-		c.room.state.Playback = PlaybackState{Playing: c.room.state.Current != nil, UpdatedAt: now}
-		operation := "播放结束，点歌列表已播放完"
-		if c.room.state.Current != nil {
-			operation = "播放结束，自动切歌：《" + sanitizeName(c.room.state.Current.Music.Name, 120) + "》"
-		}
-		c.room.state.Version++
-		err := c.room.saveStateLocked()
-		c.room.mu.Unlock()
-		if err == nil {
-			c.broadcastSnapshot()
-			c.broadcast(Event{Type: "chat", Data: operationChatMessage(c.memberID, member.Nickname, operation, now, false)})
-		}
-		return err
+		return c.room.finishTrack(command.QueueID, c.memberID, time.Now().UTC())
 	case "track_unavailable":
 		c.room.mu.Lock()
 		if c.room.state.Current == nil || c.room.state.Current.ID != command.QueueID {

@@ -29,6 +29,32 @@ const roomVolumeKey = 'musiche-room-volume';
 const title = useTitle();
 let chatReceiveQueue = Promise.resolve();
 
+const stallTimeout = 10_000;
+const maxAudioRetries = 2;
+
+// A pending play() or a legacy local resolver can outlive the selected song.
+// Stop waiting immediately on a track change, even for non-abortable promises.
+async function waitForAudio<T>(
+  task: Promise<T>,
+  signal: AbortSignal,
+  timeout: number
+) {
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let cancel: () => void;
+  const interrupted = new Promise<never>((_, reject) => {
+    cancel = () => reject(new Error('播放已取消'));
+    timer = setTimeout(() => reject(new Error('歌房音频加载超时')), timeout);
+    if (signal.aborted) cancel();
+    else signal.addEventListener('abort', cancel, { once: true });
+  });
+  try {
+    return await Promise.race([task, interrupted]);
+  } finally {
+    clearTimeout(timer);
+    signal.removeEventListener('abort', cancel!);
+  }
+}
+
 interface RoomAudioElement extends HTMLAudioElement {
   __musicheLocalGain?: GainNode;
 }
@@ -87,8 +113,10 @@ export const useRoomStore = defineStore('room', {
     pendingSeekSeconds: null as number | null,
     loadedMusicKey: '',
     loadedQueueId: '',
-    audioResolveAbort: null as AbortController | null,
-    audioResolveTimer: null as ReturnType<typeof setTimeout> | null,
+    audioSyncAbort: null as AbortController | null,
+    audioRetries: 0,
+    audioWatchPosition: 0,
+    audioStallTimer: null as ReturnType<typeof setTimeout> | null,
     audioRetryTimer: null as ReturnType<typeof setTimeout> | null,
     adminCookieSyncing: false,
     syncingAudio: false,
@@ -265,6 +293,11 @@ export const useRoomStore = defineStore('room', {
       // Do not let the old source continue while the new track is resolving.
       // This also invalidates an in-flight result for a previous queue item.
       if (previous && previousQueueId !== nextQueueId) this.resetLoadedAudio();
+      if (!snapshot.state.playback.playing) {
+        this.stopAudioWatch();
+        this.audioSyncAbort?.abort();
+        this.audio?.pause();
+      }
       if (previous && previous.room.id !== snapshot.room.id)
         this.chatMessages = [];
       this.snapshot = snapshot;
@@ -782,16 +815,65 @@ export const useRoomStore = defineStore('room', {
       localStorage.setItem(roomVolumeKey, this.volume.toString());
       if (this.audio) applyRoomAudioVolume(this.audio, this.volume);
     },
-    resetLoadedAudio() {
-      this.audioResolveAbort?.abort();
-      this.audioResolveAbort = null;
-      this.audio?.pause();
+    stopAudioWatch() {
+      if (this.audioStallTimer) clearTimeout(this.audioStallTimer);
+      this.audioStallTimer = null;
+    },
+    watchAudioProgress() {
+      if (!this.audio) return;
+      const position = this.audio.currentTime;
+      if (this.audioStallTimer) {
+        // Only real progress can extend the deadline, not repeated stalled events.
+        if (Math.abs(position - this.audioWatchPosition) < 0.1) return;
+        this.stopAudioWatch();
+      }
+      this.audioWatchPosition = position;
+      const queueId = this.loadedQueueId;
+      this.audioStallTimer = setTimeout(() => {
+        this.audioStallTimer = null;
+        const audio = this.audio;
+        if (
+          !audio || audio.ended || this.audioNeedsGesture ||
+          !this.snapshot?.state.playback.playing ||
+          !queueId || queueId !== this.loadedQueueId ||
+          queueId !== this.snapshot.state.current?.id
+        ) return;
+        if (Math.abs(audio.currentTime - position) < 0.1) {
+          this.recoverAudio('音频播放停滞');
+          return;
+        }
+        this.audioRetries = 0;
+        this.watchAudioProgress();
+      }, stallTimeout);
+    },
+    recoverAudio(reason: string) {
+      if (!this.snapshot?.state.playback.playing || this.audioNeedsGesture) return;
+      this.stopAudioWatch();
+      this.audioSyncAbort?.abort();
       this.localPlaying = false;
       this.loadedMusicKey = '';
       this.loadedQueueId = '';
       this.pendingSeekSeconds = null;
-      if (this.audioResolveTimer) clearTimeout(this.audioResolveTimer);
-      this.audioResolveTimer = null;
+      this.audio?.pause();
+      if (this.audioRetries >= maxAudioRetries) {
+        this.audioNeedsGesture = true;
+        this.lastError = reason + '，请点击播放重试';
+        return;
+      }
+      this.audioRetries++;
+      this.scheduleAudioSync(this.audioRetries === 1 ? 1000 : 4000);
+    },
+    resetLoadedAudio() {
+      this.stopAudioWatch();
+      this.audioSyncAbort?.abort();
+      this.audioSyncAbort = null;
+      this.audioRetries = 0;
+      this.audioNeedsGesture = false;
+      this.localPlaying = false;
+      this.loadedMusicKey = '';
+      this.loadedQueueId = '';
+      this.pendingSeekSeconds = null;
+      this.audio?.pause();
     },
     scheduleAudioSync(delay = 0) {
       this.audioSyncPending = true;
@@ -825,6 +907,11 @@ export const useRoomStore = defineStore('room', {
         });
         return;
       }
+      if (this.audioNeedsGesture && this.audioRetries >= maxAudioRetries) return;
+      if (!this.snapshot.state.playback.playing && !this.loadedQueueId) return;
+      const controller = new AbortController();
+      this.audioSyncAbort = controller;
+      const { signal } = controller;
       this.syncingAudio = true;
       this.audioSyncPending = false;
       // Queue IDs are unique even when somebody queues the same song twice.
@@ -836,7 +923,19 @@ export const useRoomStore = defineStore('room', {
           // references and must not be wrapped by Vue's reactive proxy.
           this.audio = markRaw(new Audio());
           applyRoomAudioVolume(this.audio, this.volume);
+          // Buffering can recur without a new playing event.
+          for (const event of ['waiting', 'stalled']) {
+            this.audio.addEventListener(event, () => {
+              if (this.localPlaying && this.loadedQueueId) this.watchAudioProgress();
+            });
+          }
+          this.audio.addEventListener('error', () => {
+            if (this.loadedQueueId && this.loadedQueueId === this.snapshot?.state.current?.id)
+              this.recoverAudio('音频加载失败');
+          });
           this.audio.addEventListener('playing', () => {
+            if (!this.loadedQueueId || !this.snapshot?.state.playback.playing) return;
+            this.watchAudioProgress();
             this.localPlaying = true;
             this.audioNeedsGesture = false;
           });
@@ -854,74 +953,57 @@ export const useRoomStore = defineStore('room', {
             )
               this.scheduleAudioSync(150);
           });
-          this.audio.addEventListener(
-            'ended',
-            () => (this.localPlaying = false)
-          );
           this.audio.addEventListener('loadedmetadata', () => {
             if (this.pendingSeekSeconds != null) {
               this.seekLocalAudio(this.pendingSeekSeconds);
             }
           });
           this.audio.addEventListener('ended', () => {
+            this.stopAudioWatch();
+            this.localPlaying = false;
             const item = this.snapshot?.state.current;
             // Ignore an end event from a source that no longer belongs to the
             // current queue item, such as after a manual track switch.
-            if (item && item.id === this.loadedQueueId && this.isAdmin)
+            if (
+              item && item.id === this.loadedQueueId &&
+              this.snapshot?.state.playback.playing && this.isAdmin && this.adminToken
+            )
               this.command('track_ended', { queueId: item.id });
           });
         }
         if (this.loadedMusicKey !== expectedKey) {
-          if (this.audioResolveTimer) clearTimeout(this.audioResolveTimer);
-          this.audioResolveTimer = null;
           let music: Music | null = null;
-          const resolveAbort = new AbortController();
-          this.audioResolveAbort?.abort();
-          this.audioResolveAbort = resolveAbort;
           try {
-            try {
-              const result = await roomRequest<{ music: Music }>(
+            const result = await waitForAudio(
+              roomRequest<{ music: Music }>(
                 `/api/v1/rooms/${this.snapshot.room.id}/resolve`,
                 {
                   method: 'POST',
-                  signal: resolveAbort.signal,
+                  signal,
                   body: JSON.stringify({
                     music: current.music,
                     quality: useSettingStore().playQuality,
+                    refresh: this.audioRetries > 0,
                     ...this.identity
                   })
                 }
+              ), signal, 15_000
+            );
+            music = result.music;
+          } catch {
+            if (signal.aborted) return;
+            music = await waitForAudio(
+              musicAPI.musicDetail({ ...current.music }), signal, 15_000
+            );
+            if (signal.aborted) return;
+            if (music?.url && this.isAdmin && current.music.type !== 'local') {
+              void this.uploadLocalCookieIfMissing(current.music.type);
+              this.reportResolvedMusic(music).catch(error =>
+                console.warn('[在线歌房] 播放地址共享失败', error)
               );
-              music = result.music;
-            } catch {
-              if (resolveAbort.signal.aborted) return;
-              // Keep the existing Web resolver as a compatibility fallback if
-              // the server resolver is unavailable. An administrator also
-              // shares the short-lived URL with the room as a fallback.
-              music = await musicAPI.musicDetail({ ...current.music });
-              if (music?.url) {
-                console.log('[在线歌房] 本地解析成功', {
-                  roomId: this.snapshot.room.id,
-                  source: current.music.type,
-                  id: current.music.id,
-                  name: current.music.name,
-                  url: music.url
-                });
-                if (this.isAdmin && current.music.type !== 'local') {
-                  await this.uploadLocalCookieIfMissing(current.music.type);
-                  this.reportResolvedMusic(music).catch(error =>
-                    console.warn('[在线歌房] 播放地址共享失败', error)
-                  );
-                }
-              }
             }
-          } finally {
-            if (this.audioResolveAbort === resolveAbort)
-              this.audioResolveAbort = null;
           }
-          // The active track changed while this URL was resolving. Its result
-          // belongs to the old item and must not overwrite the current source.
-          if (this.snapshot?.state.current?.id !== current.id) return;
+          if (signal.aborted || this.snapshot?.state.current?.id !== current.id) return;
           if (music?.noRight) {
             this.command('track_unavailable', {
               queueId: current.id,
@@ -929,34 +1011,27 @@ export const useRoomStore = defineStore('room', {
             });
             return;
           }
-          if (!music?.url) {
-            this.audioNeedsGesture = true;
-            this.lastError = '当前歌曲暂未取得可播放地址，请等待管理员解析完成';
-            return;
-          }
+          if (!music?.url) throw new Error('当前歌曲暂未取得可播放地址');
           title.value = `${music.name} - ${music.singer} - Musiche`;
           this.audio.src = music.url;
           this.loadedMusicKey = expectedKey;
           this.loadedQueueId = current.id;
-          this.audioResolveTimer = setTimeout(() => {
-            this.loadedMusicKey = '';
-            // Keep the queue ID while refreshing. If the resolver has a
-            // transient failure, the already-playing URL can continue rather
-            // than being mistaken for an unrelated stale source.
-            this.scheduleAudioSync();
-          }, 300000);
-          navigator.mediaSession.metadata = new MediaMetadata({
-            title: `${music.name} - ${music.singer} - Musiche`,
-            album: music.album || undefined,
-            artist: music.singer || undefined,
-            artwork: music.image
-              ? [
-                  {
-                    src: music.largeImage || music.mediumImage || music.image
-                  }
-                ]
-              : []
-          });
+          // A cached URL expiring doesn't invalidate a healthy media stream.
+          // Request a fresh URL only when this source actually stops working.
+          if (navigator.mediaSession && typeof MediaMetadata !== 'undefined') {
+            navigator.mediaSession.metadata = new MediaMetadata({
+              title: `${music.name} - ${music.singer} - Musiche`,
+              album: music.album || undefined,
+              artist: music.singer || undefined,
+              artwork: music.image
+                ? [
+                    {
+                      src: music.largeImage || music.mediumImage || music.image
+                    }
+                  ]
+                : []
+            });
+          }
         }
         const playback = this.snapshot.state.playback;
         const target = Math.max(
@@ -972,42 +1047,35 @@ export const useRoomStore = defineStore('room', {
         if (Math.abs(this.audio.currentTime - target) > 1.2)
           this.seekLocalAudio(target);
         if (playback.playing) {
-          try {
-            await this.audio.play();
-            this.localPlaying = !this.audio.paused;
-            this.audioNeedsGesture = false;
-          } catch {
-            // A refreshed page has no user activation, so browsers block sound
-            // until the member explicitly resumes local playback.
-            this.audioNeedsGesture = true;
-            this.localPlaying = false;
+          if (this.audio.ended && target >= this.audio.duration) return;
+          if (this.localPlaying && !this.audio.paused && !this.audio.error) {
+            this.watchAudioProgress();
+            return;
           }
+          await waitForAudio(this.audio.play(), signal, stallTimeout);
+          if (signal.aborted) return;
+          this.localPlaying = !this.audio.paused;
+          this.audioNeedsGesture = false;
+          this.watchAudioProgress();
         } else {
           this.audio.pause();
           this.localPlaying = false;
           this.audioNeedsGesture = false;
         }
       } catch (error: any) {
-        if (this.snapshot?.state.current?.id !== current.id) return;
-        const activeQueueId = this.snapshot?.state.current?.id || '';
-        const canKeepPlaying = Boolean(
-          activeQueueId &&
-          activeQueueId === this.loadedQueueId &&
-          this.audio &&
-          !this.audio.paused
-        );
-        // A temporary URL refresh failure must not turn a working playback
-        // into a pause that requires the listener to click play again.
-        if (canKeepPlaying) this.audioNeedsGesture = false;
-        else {
-          this.audio?.pause();
-          this.localPlaying = false;
+        if (signal.aborted || this.snapshot?.state.current?.id !== current.id) return;
+        if (error?.name === 'NotAllowedError') {
           this.audioNeedsGesture = true;
+          this.localPlaying = false;
+        } else {
+          this.recoverAudio(error?.message || '房间音频同步失败');
         }
-        this.lastError = error?.message || '房间音频同步失败';
       } finally {
+        controller.abort();
+        if (this.audioSyncAbort === controller) this.audioSyncAbort = null;
         this.syncingAudio = false;
-        if (this.audioSyncPending && this.snapshot) this.scheduleAudioSync();
+        if (this.audioSyncPending && this.snapshot && !this.audioRetryTimer)
+          this.scheduleAudioSync();
       }
     },
     leave(clearCurrent = true) {
@@ -1016,53 +1084,24 @@ export const useRoomStore = defineStore('room', {
       this.transport = null;
       this.connected = false;
       this.transportFailureCode = '';
-      this.audio?.pause();
-      this.localPlaying = false;
-      this.audioNeedsGesture = false;
+      this.resetLoadedAudio();
       this.memberToken = '';
       this.snapshot = null;
       this.chatKey = '';
       this.chatKeyRoomId = '';
       this.chatMessages = [];
-      this.loadedMusicKey = '';
-      this.loadedQueueId = '';
-      this.audioResolveAbort?.abort();
-      this.audioResolveAbort = null;
-      this.pendingSeekSeconds = null;
       this.audioSyncPending = false;
-      if (this.audioResolveTimer) clearTimeout(this.audioResolveTimer);
-      this.audioResolveTimer = null;
       if (this.audioRetryTimer) clearTimeout(this.audioRetryTimer);
       this.audioRetryTimer = null;
       if (clearCurrent) localStorage.removeItem(currentRoomKey);
     },
     async resumeAudio() {
       if (!this.snapshot?.state.playback.playing) return;
-      if (!this.audio?.src) {
-        this.loadedMusicKey = '';
-        await this.syncAudio();
-        return;
-      }
-      const playback = this.snapshot.state.playback;
-      const target = Math.max(
-        0,
-        playback.positionMs / 1000 +
-          Math.max(0, Date.now() - new Date(playback.updatedAt).getTime()) /
-            1000
-      );
-      if (Number.isFinite(this.audio.duration)) {
-        this.seekLocalAudio(target);
-      } else {
-        this.pendingSeekSeconds = target;
-      }
-      try {
-        await this.audio.play();
-        this.localPlaying = !this.audio.paused;
-        this.audioNeedsGesture = false;
-      } catch {
-        this.audioNeedsGesture = true;
-        this.localPlaying = false;
-      }
+      if (this.syncingAudio) return;
+      this.audioNeedsGesture = false;
+      this.audioRetries = 0;
+      this.lastError = '';
+      await this.syncAudio();
     },
     seekLocalAudio(target: number) {
       if (!this.audio) return;

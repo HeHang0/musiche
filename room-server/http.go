@@ -514,6 +514,7 @@ func (s *server) snapshot(w http.ResponseWriter, r *http.Request, room *Room) {
 }
 
 type ResolveRequest struct {
+	Refresh     bool   `json:"refresh,omitempty"`
 	Music       Music  `json:"music"`
 	Quality     string `json:"quality"`
 	VisitorID   string `json:"visitorId"`
@@ -534,7 +535,7 @@ func (s *server) resolve(w http.ResponseWriter, r *http.Request, room *Room) {
 		writeError(w, 403, "请先进入房间")
 		return
 	}
-	music, err := s.store.resolver.resolve(room, request.Music, request.Quality)
+	music, err := s.store.resolver.resolve(room, request.Music, request.Quality, request.Refresh)
 	if err != nil {
 		writeError(w, 422, err.Error())
 		return

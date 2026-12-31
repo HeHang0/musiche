@@ -22,6 +22,13 @@ func main() {
 	}
 	store.logger = logger
 	go func() {
+		ticker := time.NewTicker(2 * time.Second)
+		defer ticker.Stop()
+		for now := range ticker.C {
+			store.advanceOverdueTracks(now.UTC())
+		}
+	}()
+	go func() {
 		ticker := time.NewTicker(time.Minute)
 		defer ticker.Stop()
 		for range ticker.C {

@@ -376,6 +376,16 @@ func TestWebSocketQueueCommand(t *testing.T) {
 	if unauthorizedEnded.Type != "error" {
 		t.Fatalf("track-ended without an administrator token was not rejected: %#v", unauthorizedEnded)
 	}
+	// A paused track ignores late end notifications. Resume before reporting its end.
+	if err := websocket.JSON.Send(connection, ClientCommand{Action: "play_toggle", AdminToken: adminToken}); err != nil {
+		t.Fatal(err)
+	}
+	for _, kind := range []string{"snapshot", "chat"} {
+		var resumed Event
+		if err := websocket.JSON.Receive(connection, &resumed); err != nil || resumed.Type != kind {
+			t.Fatalf("resume: expected %s, got %#v, error: %v", kind, resumed, err)
+		}
+	}
 	if err := websocket.JSON.Send(connection, ClientCommand{Action: "track_ended", QueueID: currentQueueID, AdminToken: adminToken}); err != nil {
 		t.Fatal(err)
 	}
